@@ -1,0 +1,31 @@
+# Local dependencies for Scandrix dev.
+#
+# The metadata DB (MySQL) lives on the user's RDS in production/dev — see
+# DATABASE_URL in .env. This compose file only brings up Redis, which is
+# required for BullMQ queue coordination.
+#
+# Usage:
+#   pnpm db:up     # start Redis
+#   pnpm db:down   # stop
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: scandrix-redis
+    restart: unless-stopped
+    ports:
+      # Host port is overridable via REDIS_HOST_PORT in .env (defaults to
+      # 6379). Use this when you have another project's Redis already on
+      # 6379 — set REDIS_HOST_PORT=6380 in .env, then make REDIS_URL point
+      # at redis://localhost:6380.
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - scandrix_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  scandrix_redis_data:

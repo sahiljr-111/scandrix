@@ -1,0 +1,65 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build outputs
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+
+# next.js / swc
+.swc/
+
+# turborepo
+.turbo/
+
+# env — only `.env.example` is committed; all real env files are local
+.env
+.env.local
+.env.*.local
+.env.*
+!.env.example
+
+# logs
+logs/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# editor / IDE
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json.example
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# coverage / test output
+coverage/
+.nyc_output/
+
+# prisma — dev shadow-DB migrations only
+apps/api/prisma/migrations/dev/
+
+# Scandrix runtime workspaces — cloned target repos + dev-mode per-service
+# logs (written by `pnpm dev` via scripts/dev.sh). Safe to delete; the
+# tools recreate them on demand.
+.scandrix-workspace/
+workspaces/
+
+# secrets / keys (defensive — should never be in the tree, but if someone
+# drops one by accident, git won't pick it up)
+*.pem
+*.key
+*.cer
+*.p12
+secrets/
+
+# OS / tooling junk
+*.bak
+*.orig
+.tmp/

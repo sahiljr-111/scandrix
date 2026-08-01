@@ -1,0 +1,1088 @@
+// Scandrix internal metadata schema (MySQL).
+//
+// Lives in a dedicated database (SCANDRIX_META) on the same RDS instance that
+// hosts the application databases Scandrix analyzes. Despite colocation, this
+// schema MUST be excluded from the Phase 3 schema inspector's scope to avoid
+// recursive governance.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = []
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// -------- Users + auth (Phase 1 RBAC) --------
+//
+// Phase 1 ships the smallest unit of safety: a user table + login + a single
+// role check on the SQL-execute endpoint. Approval workflow, repo scoping,
+// TOTP, role-promotion UI, audit log, and per-user visibility live in later
+// phases (see the deferred-auth-rbac memory). Additive-only: no existing
+// rows in `query_assessments` / `query_executions` change shape.
+
+enum UserRole {
+  // Read/analyze access only. Cannot reach the SQL execute endpoint.
+  NORMAL
+  // Full access (the "DEVOPS" role from the plan). The role check on
+  // POST /query-analyzer/assessments/:id/execute requires this.
+  DEVOPS
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.VarChar(36)
+  email        String   @unique @db.VarChar(255)
+  // argon2id hash of the password. Never stored or logged in plaintext.
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  role         UserRole @default(NORMAL)
+  isActive     Boolean  @default(true) @map("is_active")
+  displayName  String?  @map("display_name") @db.VarChar(255)
+  lastLoginAt  DateTime? @map("last_login_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // -------- Phase 3: TOTP (DEVOPS-only enforcement, but field is on every user) --------
+  // AES-256-GCM via @scandrix/crypto. Stored only after enrollment is confirmed
+  // (provisional secret lives in a short-lived signed cookie during setup).
+  // Once `totpEnabled` flips true, login requires a code from this secret.
+  totpSecretCiphertext Bytes?    @map("totp_secret_ciphertext")
+  totpSecretIv         Bytes?    @map("totp_secret_iv")
+  totpSecretAuthTag    Bytes?    @map("totp_secret_auth_tag")
+  totpEnabled          Boolean   @default(false) @map("totp_enabled")
+  totpEnrolledAt       DateTime? @map("totp_enrolled_at")
+  // SHA-256 hashes of single-use recovery codes (joined with newlines, encrypted).
+  // We don't store the plaintext codes — they're shown ONCE at enrollment.
+  totpRecoveryHashes   Bytes?    @map("totp_recovery_hashes")
+  totpRecoveryIv       Bytes?    @map("totp_recovery_iv")
+  totpRecoveryAuthTag  Bytes?    @map("totp_recovery_auth_tag")
+
+  // Phase 4 multi-assign: a user can be assigned to many repositories via
+  // the join table below. Replaces the old singular `assignedRepositories`
+  // back-relation (which was driven by Repository.assignedUserId).
+  repositoryAssignments   RepositoryAssignment[] @relation("UserRepoAssignments")
+  // Audit trail: assignments this user has handed out to other users.
+  // Nullable on the join row (SetNull) so deleting an admin doesn't cascade.
+  repositoryAssignmentsMade RepositoryAssignment[] @relation("UserMadeAssignments")
+  submittedExecutions      QueryExecution[] @relation("ExecutionSubmittedBy")
+  approvedExecutions       QueryExecution[] @relation("ExecutionApprovedBy")
+  auditEvents              AuditLogEntry[]   @relation("AuditActor")
+
+  @@map("users")
+}
+
+// Phase 4: many-to-many between Repository and User. Replaces the old
+// single-owner column on Repository. A NORMAL user can see / scan / submit
+// for any repo where a row in this table joins them to it. DEVOPS bypass
+// this table entirely (they see all repos).
+//
+// `assignedById` records who handed out the assignment for audit purposes;
+// it's nullable + SetNull so deleting that admin user doesn't cascade-kill
+// the assignment.
+model RepositoryAssignment {
+  repositoryId String   @map("repository_id") @db.VarChar(36)
+  userId       String   @map("user_id") @db.VarChar(36)
+  assignedAt   DateTime @default(now()) @map("assigned_at")
+  assignedById String?  @map("assigned_by_id") @db.VarChar(36)
+
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  user       User       @relation("UserRepoAssignments", fields: [userId], references: [id], onDelete: Cascade)
+  assignedBy User?      @relation("UserMadeAssignments", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@id([repositoryId, userId])
+  @@index([userId])
+  @@index([repositoryId])
+  @@index([assignedById])
+  @@map("repository_assignments")
+}
+
+// -------- Phase 3: Audit log --------
+//
+// Append-only history of security-relevant actions. We don't promise
+// tamper-evidence at the DB layer (no hash-chained `prev_hash` column yet),
+// but rows are write-only from the app (no UPDATE/DELETE paths) and the
+// schema gives reviewers enough structure to reconstruct the timeline:
+//
+//   - LOGIN_SUCCESS / LOGIN_FAILURE — keyed by email so failed attempts on
+//     nonexistent users are still recorded
+//   - TOTP_ENROLLED / TOTP_DISABLED
+//   - ROLE_CHANGED — subjectType=USER, subjectId=target user id, payload =
+//     { from: 'NORMAL', to: 'DEVOPS' }
+//   - USER_CREATED / USER_DEACTIVATED / USER_REACTIVATED / PASSWORD_RESET
+//   - REPO_ASSIGNED / REPO_UNASSIGNED
+//   - DB_CREATED / DB_DELETED / DB_UPDATED / DB_ATTACHED / DB_DETACHED
+//   - EXECUTION_SUBMITTED / EXECUTION_APPROVED / EXECUTION_REJECTED
+//   - EXECUTION_RAN — final worker outcome (status flipped to COMPLETED/FAILED)
+//
+// `actorId` is null for failed logins (we don't have a user) and for the
+// rare worker-triggered event.
+model AuditLogEntry {
+  id          String   @id @default(uuid()) @db.VarChar(36)
+  // Stable machine code. See enum-like list above.
+  action      String   @db.VarChar(64)
+  // ID of the user performing the action. Null when no user is resolvable
+  // (e.g., login for an unknown email).
+  actorId     String?  @map("actor_id") @db.VarChar(36)
+  actorEmail  String?  @map("actor_email") @db.VarChar(255)
+  // Logical type of the subject of the action: 'USER' | 'REPO' | 'DATABASE'
+  // | 'EXECUTION' | 'AUTH'. Free-text on purpose (no enum) so new event types
+  // can land without a migration.
+  subjectType String?  @map("subject_type") @db.VarChar(64)
+  subjectId   String?  @map("subject_id") @db.VarChar(36)
+  // Structured payload — before/after for state changes, free-form for
+  // categorical events (e.g. login failure reason).
+  payload     Json?
+  // Best-effort client IP from x-forwarded-for / remote address.
+  ip          String?  @db.VarChar(64)
+  userAgent   String?  @map("user_agent") @db.VarChar(512)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([action])
+  @@index([subjectType, subjectId])
+  @@index([createdAt])
+  @@map("audit_log")
+}
+
+// -------- Repositories --------
+
+enum GitHubAuthProviderKind {
+  PAT
+  GITHUB_APP
+}
+
+model Repository {
+  id                String                 @id @default(uuid()) @db.VarChar(36)
+  owner             String                 @db.VarChar(255)
+  name              String                 @db.VarChar(255)
+  fullName          String                 @unique @map("full_name") @db.VarChar(511)
+  cloneUrl          String                 @map("clone_url") @db.VarChar(1024)
+  defaultBranch     String                 @default("main") @map("default_branch") @db.VarChar(255)
+  description       String?                @db.Text
+  authProviderKind  GitHubAuthProviderKind @default(PAT) @map("auth_provider_kind")
+  // Opaque reference resolved by the auth provider.
+  // For PAT: refers to a row in EncryptedCredential.label.
+  // For GITHUB_APP: refers to an installation id (future phase).
+  authCredentialRef String                 @map("auth_credential_ref") @db.VarChar(511)
+  // Phase 4 multi-assign: replaces the old `assignedUserId` single-owner
+  // column. NORMAL users can see/scan a repo when a `RepositoryAssignment`
+  // row joins them to it. DEVOPS bypass this entirely.
+  assignments       RepositoryAssignment[]
+  lastSyncedAt      DateTime?              @map("last_synced_at")
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+
+  scans           Scan[]
+  databases       RepositoryDatabase[]
+
+  @@index([owner])
+  @@map("repositories")
+}
+
+// Stores AES-256-GCM encrypted secrets (e.g. PATs).
+// The key lives in CREDENTIAL_ENCRYPTION_KEY env var (KMS-backed in production).
+model EncryptedCredential {
+  id         String   @id @default(uuid()) @db.VarChar(36)
+  // Logical label (e.g. "repo:owner/name:pat") used for lookup.
+  label      String   @unique @db.VarChar(511)
+  ciphertext Bytes
+  iv         Bytes
+  authTag    Bytes    @map("auth_tag")
+  createdAt  DateTime @default(now()) @map("created_at")
+  rotatedAt  DateTime @default(now()) @map("rotated_at")
+
+  @@map("encrypted_credentials")
+}
+
+// -------- Scans --------
+
+enum ScanStatus {
+  QUEUED
+  CLONING
+  SCANNING
+  PARSING
+  COMPLETED
+  FAILED
+}
+
+enum ScanTrigger {
+  MANUAL
+  WEBHOOK
+  SCHEDULED
+}
+
+model Scan {
+  id            String        @id @default(uuid()) @db.VarChar(36)
+  repositoryId  String        @map("repository_id") @db.VarChar(36)
+  branch        String        @db.VarChar(255)
+  commitSha     String?       @map("commit_sha") @db.VarChar(64)
+  status        ScanStatus    @default(QUEUED)
+  trigger       ScanTrigger   @default(MANUAL)
+  // Which environment's attached databases this scan inspects.
+  environment   DbEnvironment @default(STAGING)
+  workspacePath String?     @map("workspace_path") @db.VarChar(1024)
+  errorMessage  String?     @map("error_message") @db.Text
+  stats         Json?
+  startedAt     DateTime?   @map("started_at")
+  completedAt   DateTime?   @map("completed_at")
+  createdAt     DateTime    @default(now()) @map("created_at")
+
+  repository          Repository           @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  services            Service[]
+  logs                ScanLog[]
+  snapshots           DbSchemaSnapshot[]
+  driftReports        DriftReport[]
+  queryAnalyses       QueryAnalysis[]
+  optimizationReports OptimizationReport[]
+
+  @@index([repositoryId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("scans")
+}
+
+enum ScanLogLevel {
+  debug
+  info
+  warn
+  error
+}
+
+model ScanLog {
+  id        String       @id @default(uuid()) @db.VarChar(36)
+  scanId    String       @map("scan_id") @db.VarChar(36)
+  level     ScanLogLevel
+  message   String       @db.Text
+  meta      Json?
+  createdAt DateTime     @default(now()) @map("created_at")
+
+  scan Scan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+
+  @@index([scanId])
+  @@map("scan_logs")
+}
+
+// -------- Detected services (a repo may contain N Node services) --------
+
+model Service {
+  id                 String    @id @default(uuid()) @db.VarChar(36)
+  scanId             String    @map("scan_id") @db.VarChar(36)
+  name               String    @db.VarChar(255)
+  relativePath       String    @map("relative_path") @db.VarChar(1024)
+  packageJsonName    String?   @map("package_json_name") @db.VarChar(255)
+  packageJsonVersion String?   @map("package_json_version") @db.VarChar(64)
+  nodeEngine         String?   @map("node_engine") @db.VarChar(64)
+  hasSequelize       Boolean   @default(false) @map("has_sequelize")
+  sequelizeVersion   String?   @map("sequelize_version") @db.VarChar(64)
+  modelsDirPath      String?   @map("models_dir_path") @db.VarChar(1024)
+  migrationsDirPath  String?   @map("migrations_dir_path") @db.VarChar(1024)
+  // MySQL doesn't have native array types. We store the path list as JSON.
+  // Application code is the source of truth for shape (string[]).
+  dbConfigPaths      Json      @map("db_config_paths")
+  detectedAt         DateTime  @default(now()) @map("detected_at")
+  parsedAt           DateTime? @map("parsed_at")
+
+  scan   Scan             @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  models SequelizeModel[]
+
+  @@index([scanId])
+  @@map("services")
+}
+
+// -------- Sequelize models extracted from source --------
+
+enum SequelizeDefinitionStyle {
+  DEFINE
+  CLASS_INIT
+  DECORATOR
+}
+
+model SequelizeModel {
+  id              String                   @id @default(uuid()) @db.VarChar(36)
+  serviceId       String                   @map("service_id") @db.VarChar(36)
+  modelName       String                   @map("model_name") @db.VarChar(255)
+  tableName       String                   @map("table_name") @db.VarChar(255)
+  filePath        String                   @map("file_path") @db.VarChar(1024)
+  definitionStyle SequelizeDefinitionStyle @map("definition_style")
+  timestamps      Boolean                  @default(true)
+  paranoid        Boolean                  @default(false)
+  underscored     Boolean                  @default(false)
+  freezeTableName Boolean                  @default(false) @map("freeze_table_name")
+  schemaName      String?                  @map("schema_name") @db.VarChar(255)
+  warnings        Json?
+  createdAt       DateTime                 @default(now()) @map("created_at")
+
+  service Service           @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  columns SequelizeColumn[]
+  indexes SequelizeIndex[]
+
+  @@index([serviceId])
+  @@index([tableName])
+  @@map("sequelize_models")
+}
+
+model SequelizeColumn {
+  id               String  @id @default(uuid()) @db.VarChar(36)
+  modelId          String  @map("model_id") @db.VarChar(36)
+  fieldName        String  @map("field_name") @db.VarChar(255)
+  columnName       String  @map("column_name") @db.VarChar(255)
+  rawType          String  @map("raw_type") @db.VarChar(1024)
+  normalizedType   Json    @map("normalized_type")
+  allowNull        Boolean @default(true) @map("allow_null")
+  primaryKey       Boolean @default(false) @map("primary_key")
+  // Stored as JSON because Sequelize accepts both `boolean` and `string` (index group name).
+  unique           Json
+  autoIncrement    Boolean @default(false) @map("auto_increment")
+  defaultValueRaw  String? @map("default_value_raw") @db.Text
+  defaultValueKind String? @map("default_value_kind") @db.VarChar(64)
+  comment          String? @db.Text
+  references       Json?
+  validations      Json?
+
+  model SequelizeModel @relation(fields: [modelId], references: [id], onDelete: Cascade)
+
+  @@index([modelId])
+  @@map("sequelize_columns")
+}
+
+model SequelizeIndex {
+  id      String  @id @default(uuid()) @db.VarChar(36)
+  modelId String  @map("model_id") @db.VarChar(36)
+  name    String? @db.VarChar(255)
+  // MySQL has no array type; stored as a JSON array of strings.
+  fields  Json
+  unique  Boolean @default(false)
+  using   String? @db.VarChar(64)
+  type    String? @db.VarChar(64)
+
+  model SequelizeModel @relation(fields: [modelId], references: [id], onDelete: Cascade)
+
+  @@index([modelId])
+  @@map("sequelize_indexes")
+}
+
+// =========================================================================
+// Phase 2 — MySQL Schema Inspector & Drift Detection
+// =========================================================================
+
+// Environment a database connection belongs to. A scan targets exactly one
+// environment; codebases whose tables live in one DB in staging but are split
+// across several DBs in production are handled by attaching the relevant
+// connections per environment and scanning that environment.
+enum DbEnvironment {
+  STAGING
+  PRODUCTION
+  OTHER
+}
+
+enum RdsResourceType {
+  DB_INSTANCE
+  AURORA_CLUSTER
+}
+
+// A live database Scandrix can inspect — now a GLOBAL registry entry, not owned
+// by a single repository. Repositories attach the connections they need
+// (many-to-many via RepositoryDatabase). Each connection is tagged with an
+// environment so a scan can resolve only the DBs for the environment it targets.
+model TargetDatabase {
+  id           String        @id @default(uuid()) @db.VarChar(36)
+  // Friendly label, e.g. "RC", "Vehicle", "RTO_VICKY_TEST".
+  label        String        @db.VarChar(64)
+  environment  DbEnvironment @default(STAGING)
+  host         String        @db.VarChar(512)
+  port         Int           @default(3306)
+  username     String        @db.VarChar(255)
+  databaseName String        @map("database_name") @db.VarChar(255)
+  // Reference to EncryptedCredential.label storing the password.
+  passwordRef  String        @map("password_ref") @db.VarChar(511)
+  notes        String?       @db.Text
+  awsRegion    String?       @map("aws_region") @db.VarChar(64)
+  rdsResourceType RdsResourceType? @map("rds_resource_type")
+  rdsDbInstanceIdentifier String? @map("rds_db_instance_identifier") @db.VarChar(255)
+  rdsDbClusterIdentifier  String? @map("rds_db_cluster_identifier") @db.VarChar(255)
+  rdsInstanceIdentifierForHealth String? @map("rds_instance_identifier_for_health") @db.VarChar(255)
+  // Last successful inspection (mirrors Repository.lastSyncedAt for UX).
+  lastInspectedAt DateTime?  @map("last_inspected_at")
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
+
+  repositories     RepositoryDatabase[]
+  snapshots        DbSchemaSnapshot[]
+  queryAssessments QueryAssessment[]
+
+  // A label is unique within an environment (so "RC" can exist for both
+  // STAGING and PRODUCTION as distinct connections).
+  @@unique([label, environment])
+  @@index([environment])
+  @@map("target_databases")
+}
+
+// Join: which database connections a repository has attached. Many-to-many.
+model RepositoryDatabase {
+  repositoryId     String   @map("repository_id") @db.VarChar(36)
+  targetDatabaseId String   @map("target_database_id") @db.VarChar(36)
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  repository     Repository     @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  targetDatabase TargetDatabase @relation(fields: [targetDatabaseId], references: [id], onDelete: Cascade)
+
+  @@id([repositoryId, targetDatabaseId])
+  @@index([targetDatabaseId])
+  @@map("repository_databases")
+}
+
+enum InspectionStatus {
+  QUEUED
+  INSPECTING
+  COMPLETED
+  FAILED
+}
+
+// One snapshot of a target DB's schema at a point in time.
+// Snapshots are immutable — re-inspecting creates a new row.
+model DbSchemaSnapshot {
+  id               String           @id @default(uuid()) @db.VarChar(36)
+  targetDbId       String           @map("target_db_id") @db.VarChar(36)
+  // Scan that triggered this snapshot. Null when manually triggered.
+  scanId           String?          @map("scan_id") @db.VarChar(36)
+  status           InspectionStatus @default(QUEUED)
+  errorMessage     String?          @map("error_message") @db.Text
+  serverVersion    String?          @map("server_version") @db.VarChar(128)
+  defaultCharset   String?          @map("default_charset") @db.VarChar(64)
+  defaultCollation String?          @map("default_collation") @db.VarChar(64)
+  tableCount       Int              @default(0) @map("table_count")
+  columnCount      Int              @default(0) @map("column_count")
+  startedAt        DateTime?        @map("started_at")
+  completedAt      DateTime?        @map("completed_at")
+  createdAt        DateTime         @default(now()) @map("created_at")
+
+  targetDb            TargetDatabase       @relation(fields: [targetDbId], references: [id], onDelete: Cascade)
+  scan                Scan?                @relation(fields: [scanId], references: [id], onDelete: SetNull)
+  tables              DbTable[]
+  driftReports        DriftReport[]
+  optimizationReports OptimizationReport[]
+  queryAssessments    QueryAssessment[]
+
+  @@index([targetDbId])
+  @@index([scanId])
+  @@map("db_schema_snapshots")
+}
+
+model DbTable {
+  id            String  @id @default(uuid()) @db.VarChar(36)
+  snapshotId    String  @map("snapshot_id") @db.VarChar(36)
+  schemaName    String  @map("schema_name") @db.VarChar(255)
+  tableName     String  @map("table_name") @db.VarChar(255)
+  engine        String? @db.VarChar(64)
+  charset       String? @db.VarChar(64)
+  collation     String? @db.VarChar(64)
+  // INFORMATION_SCHEMA.TABLES.TABLE_ROWS is an estimate for InnoDB; treat as advisory.
+  rowCount      BigInt? @map("row_count")
+  dataSizeBytes BigInt? @map("data_size_bytes")
+  comment       String? @db.Text
+
+  snapshot DbSchemaSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  columns  DbColumn[]
+  indexes  DbIndex[]
+
+  @@unique([snapshotId, schemaName, tableName])
+  @@index([snapshotId])
+  @@map("db_tables")
+}
+
+model DbColumn {
+  id              String  @id @default(uuid()) @db.VarChar(36)
+  tableId         String  @map("table_id") @db.VarChar(36)
+  columnName      String  @map("column_name") @db.VarChar(255)
+  ordinalPosition Int     @map("ordinal_position")
+  // DATA_TYPE = "varchar", "int", "json", etc. (no params)
+  dataType        String  @map("data_type") @db.VarChar(64)
+  // COLUMN_TYPE = "varchar(100)", "int(11) unsigned", "enum('a','b')"
+  columnType      String  @map("column_type") @db.VarChar(1024)
+  // Same shape as @scandrix/shared-types NormalizedDataType — enables structural compare.
+  normalizedType  Json    @map("normalized_type")
+  isNullable      Boolean @map("is_nullable")
+  columnDefault   String? @map("column_default") @db.Text
+  charset         String? @db.VarChar(64)
+  collation       String? @db.VarChar(64)
+  isPrimaryKey    Boolean @default(false) @map("is_primary_key")
+  // True only for single-column unique indexes; multi-column unique
+  // constraints are tracked via DbIndex.
+  isUnique        Boolean @default(false) @map("is_unique")
+  // INFORMATION_SCHEMA.COLUMNS.EXTRA — e.g. "auto_increment", "on update CURRENT_TIMESTAMP".
+  extra           String? @db.VarChar(255)
+  comment         String? @db.Text
+
+  table DbTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@unique([tableId, columnName])
+  @@index([tableId])
+  @@map("db_columns")
+}
+
+model DbIndex {
+  id        String  @id @default(uuid()) @db.VarChar(36)
+  tableId   String  @map("table_id") @db.VarChar(36)
+  indexName String  @map("index_name") @db.VarChar(255)
+  isUnique  Boolean @map("is_unique")
+  isPrimary Boolean @map("is_primary")
+  // BTREE | HASH | FULLTEXT | SPATIAL
+  indexType String? @map("index_type") @db.VarChar(64)
+  // Ordered array: [{ columnName, seqInIndex, subPart, collation }]
+  columns   Json
+
+  table DbTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@unique([tableId, indexName])
+  @@index([tableId])
+  @@map("db_indexes")
+}
+
+// -------- Drift reports --------
+
+enum DriftStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+// One drift report per scan. Presence-based across ALL the databases attached
+// for the scan's environment: a model's table is only "missing" when it is
+// absent from EVERY attached DB. `snapshotId` is nullable and, when set, points
+// at the most-recently-completed snapshot the report was computed from (for
+// reference / debugging); the actual comparison unions all the scan's snapshots.
+model DriftReport {
+  id              String      @id @default(uuid()) @db.VarChar(36)
+  scanId          String      @map("scan_id") @db.VarChar(36)
+  snapshotId      String?     @map("snapshot_id") @db.VarChar(36)
+  // How many of the environment's databases were covered when computed.
+  databasesCovered Int        @default(0) @map("databases_covered")
+  status          DriftStatus @default(QUEUED)
+  findingsTotal   Int         @default(0) @map("findings_total")
+  // { CRITICAL: N, HIGH: N, MEDIUM: N, LOW: N, INFO: N }
+  bySeverity      Json?       @map("by_severity")
+  errorMessage    String?     @map("error_message") @db.Text
+  startedAt       DateTime?   @map("started_at")
+  completedAt     DateTime?   @map("completed_at")
+  createdAt       DateTime    @default(now()) @map("created_at")
+
+  scan     Scan              @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  snapshot DbSchemaSnapshot? @relation(fields: [snapshotId], references: [id], onDelete: SetNull)
+  findings DriftFinding[]
+
+  @@unique([scanId])
+  @@index([scanId])
+  @@index([snapshotId])
+  @@index([status])
+  @@map("drift_reports")
+}
+
+enum DriftSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  INFO
+}
+
+model DriftFinding {
+  id             String        @id @default(uuid()) @db.VarChar(36)
+  reportId       String        @map("report_id") @db.VarChar(36)
+  severity       DriftSeverity
+  // Stable machine code — e.g. MISSING_COLUMN_IN_DB, TYPE_MISMATCH, LENGTH_MISMATCH.
+  category       String        @db.VarChar(64)
+  modelName      String?       @map("model_name") @db.VarChar(255)
+  tableName      String?       @map("table_name") @db.VarChar(255)
+  columnName     String?       @map("column_name") @db.VarChar(255)
+  indexName      String?       @map("index_name") @db.VarChar(255)
+  // What the Sequelize model said vs what's actually in the DB.
+  modelValue     Json?         @map("model_value")
+  dbValue        Json?         @map("db_value")
+  // Human-readable explanation.
+  message        String        @db.Text
+  // Per the user's source-of-truth rule, the recommendation always points
+  // at fixing the *model*, never the live DB.
+  recommendation String        @db.Text
+
+  report DriftReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@index([reportId])
+  @@index([severity])
+  @@index([category])
+  @@map("drift_findings")
+}
+
+// =========================================================================
+// Phase 3 — Query Analyzer & SQL Injection Detection
+// =========================================================================
+
+enum QueryAnalysisStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum QueryFindingSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  INFO
+}
+
+model QueryAnalysis {
+  id            String              @id @default(uuid()) @db.VarChar(36)
+  scanId        String              @unique @map("scan_id") @db.VarChar(36)
+  status        QueryAnalysisStatus @default(QUEUED)
+  findingsTotal Int                 @default(0) @map("findings_total")
+  bySeverity    Json?               @map("by_severity")
+  byCategory    Json?               @map("by_category")
+  filesAnalyzed Int                 @default(0) @map("files_analyzed")
+  filesSkipped  Int                 @default(0) @map("files_skipped")
+  errorMessage  String?             @map("error_message") @db.Text
+  startedAt     DateTime?           @map("started_at")
+  completedAt   DateTime?           @map("completed_at")
+  createdAt     DateTime            @default(now()) @map("created_at")
+
+  scan     Scan           @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  findings QueryFinding[]
+
+  @@index([status])
+  @@map("query_analyses")
+}
+
+model QueryFinding {
+  id             String               @id @default(uuid()) @db.VarChar(36)
+  analysisId     String               @map("analysis_id") @db.VarChar(36)
+  severity       QueryFindingSeverity
+  // Stable machine codes: SQL_INJECTION, SELECT_STAR, MISSING_WHERE, ...
+  category       String               @db.VarChar(64)
+  // Path relative to the repo root.
+  filePath       String               @map("file_path") @db.VarChar(1024)
+  lineNumber     Int                  @map("line_number")
+  columnNumber   Int?                 @map("column_number")
+  // For Sequelize-style: "findAll" / "update" / etc. For raw: "query".
+  methodName     String?              @map("method_name") @db.VarChar(64)
+  // For Sequelize-style: receiver name (model name in most cases).
+  receiverName   String?              @map("receiver_name") @db.VarChar(255)
+  // Source code excerpt anchored at the finding (short, redacted).
+  snippet        String?              @db.Text
+  // The raw SQL string, if statically known. Null for dynamic.
+  sqlText        String?              @map("sql_text") @db.Text
+  message        String               @db.Text
+  recommendation String               @db.Text
+
+  analysis QueryAnalysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+
+  @@index([analysisId])
+  @@index([severity])
+  @@index([category])
+  @@index([filePath])
+  @@map("query_findings")
+}
+
+// =========================================================================
+// Phase 4 — Intelligent Index Advisor & Schema Optimization
+// =========================================================================
+
+enum OptimizationStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum OptimizationSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  INFO
+}
+
+enum OptimizationArea {
+  INDEX
+  SCHEMA
+}
+
+model OptimizationReport {
+  id                String             @id @default(uuid()) @db.VarChar(36)
+  scanId            String             @map("scan_id") @db.VarChar(36)
+  snapshotId        String             @map("snapshot_id") @db.VarChar(36)
+  status            OptimizationStatus @default(QUEUED)
+  // Scores: 0–100, higher is better. NULL until COMPLETED.
+  healthScore       Int?               @map("health_score")
+  indexingScore     Int?               @map("indexing_score")
+  optimizationScore Int?               @map("optimization_score")
+  findingsTotal     Int                @default(0) @map("findings_total")
+  bySeverity        Json?              @map("by_severity")
+  byCategory        Json?              @map("by_category")
+  byArea            Json?              @map("by_area")
+  // Workspace metrics (queries observed in the analyzed repo).
+  queryCallSites    Int                @default(0) @map("query_call_sites")
+  errorMessage      String?            @map("error_message") @db.Text
+  startedAt         DateTime?          @map("started_at")
+  completedAt       DateTime?          @map("completed_at")
+  createdAt         DateTime           @default(now()) @map("created_at")
+
+  scan     Scan                  @relation(fields: [scanId], references: [id], onDelete: Cascade)
+  snapshot DbSchemaSnapshot      @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  findings OptimizationFinding[]
+
+  @@unique([scanId, snapshotId])
+  @@index([scanId])
+  @@index([snapshotId])
+  @@index([status])
+  @@map("optimization_reports")
+}
+
+model OptimizationFinding {
+  id             String               @id @default(uuid()) @db.VarChar(36)
+  reportId       String               @map("report_id") @db.VarChar(36)
+  severity       OptimizationSeverity
+  area           OptimizationArea
+  // Stable machine codes — MISSING_INDEX, DUPLICATE_INDEX, WRONG_DATATYPE, ...
+  category       String               @db.VarChar(64)
+  tableName      String?              @map("table_name") @db.VarChar(255)
+  columnName     String?              @map("column_name") @db.VarChar(255)
+  indexName      String?              @map("index_name") @db.VarChar(255)
+  // For composite indexes, the ordered column list.
+  columns        Json?
+  // Structured payload: e.g. observed query frequency, current type, suggested type.
+  details        Json?
+  // Estimated qualitative impact: { impact: 'high' | 'medium' | 'low', notes: '...' }.
+  impactEstimate Json?                @map("impact_estimate")
+  message        String               @db.Text
+  recommendation String               @db.Text
+  // Suggested DDL for the user to review. NEVER auto-executed.
+  suggestedSql   String?              @map("suggested_sql") @db.Text
+
+  report OptimizationReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@index([reportId])
+  @@index([severity])
+  @@index([area])
+  @@index([category])
+  @@index([tableName])
+  @@map("optimization_findings")
+}
+
+// =========================================================================
+// Phase 5 — AI Recommendation Engine
+// =========================================================================
+
+enum AiFindingKind {
+  DRIFT
+  QUERY
+  OPTIMIZATION
+}
+
+enum AiProviderKind {
+  GEMINI
+  CLAUDE
+  OPENAI
+}
+
+// Cached AI enrichment for a specific finding. Keyed by (kind, findingId,
+// model) — the same finding regenerated against a different model is a
+// separate row, which makes A/B comparisons trivial later.
+model AiRecommendation {
+  id           String         @id @default(uuid()) @db.VarChar(36)
+  // We can't FK to three different finding tables polymorphically in Prisma,
+  // so we carry (kind, findingId) and look up at read time.
+  kind         AiFindingKind
+  findingId    String         @map("finding_id") @db.VarChar(36)
+  provider     AiProviderKind
+  model        String         @db.VarChar(128)
+  // What was asked. We don't store the full prompt body to keep rows small,
+  // but a hash lets us invalidate the cache when prompt template changes.
+  promptHash   String         @map("prompt_hash") @db.VarChar(64)
+  // The AI's structured response.
+  summary      String         @db.Text
+  saferAlternative String?   @map("safer_alternative") @db.Text
+  productionImpact String?   @map("production_impact") @db.Text
+  notes        String?        @db.Text
+  // Token accounting for budgeting.
+  inputTokens  Int            @default(0) @map("input_tokens")
+  outputTokens Int            @default(0) @map("output_tokens")
+  // Errors during generation, if any. Row still persisted for replay.
+  errorMessage String?        @map("error_message") @db.Text
+  createdAt    DateTime       @default(now()) @map("created_at")
+
+  @@unique([kind, findingId, model])
+  @@index([kind, findingId])
+  @@index([createdAt])
+  @@map("ai_recommendations")
+}
+
+// Conversational DBA assistant — one thread per (scan or repo).
+model AiConversation {
+  id           String         @id @default(uuid()) @db.VarChar(36)
+  // Either scoped to a scan or to a repository. At least one must be set.
+  scanId       String?        @map("scan_id") @db.VarChar(36)
+  repositoryId String?        @map("repository_id") @db.VarChar(36)
+  title        String?        @db.VarChar(255)
+  provider     AiProviderKind
+  model        String         @db.VarChar(128)
+  // Sum of token usage across all messages — cheap budget guard.
+  totalInputTokens  Int       @default(0) @map("total_input_tokens")
+  totalOutputTokens Int       @default(0) @map("total_output_tokens")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  messages AiMessage[]
+
+  @@index([scanId])
+  @@index([repositoryId])
+  @@index([createdAt])
+  @@map("ai_conversations")
+}
+
+enum AiMessageRole {
+  user
+  assistant
+  system
+}
+
+model AiMessage {
+  id             String        @id @default(uuid()) @db.VarChar(36)
+  conversationId String        @map("conversation_id") @db.VarChar(36)
+  role           AiMessageRole
+  content        String        @db.LongText
+  // Per-message token usage when role = assistant.
+  inputTokens    Int           @default(0) @map("input_tokens")
+  outputTokens  Int           @default(0) @map("output_tokens")
+  errorMessage   String?       @map("error_message") @db.Text
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@index([createdAt])
+  @@map("ai_messages")
+}
+
+// =========================================================================
+// Phase 6 — Query Analyzer (validate → schedule → execute)
+// =========================================================================
+
+enum QueryAssessmentMode {
+  NL          // user typed natural language; SQL was generated
+  SQL         // user typed SQL directly
+}
+
+enum QueryRiskLevel {
+  SAFE
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum QueryIssueSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  INFO
+}
+
+// One row per analyze-this-query request. Holds the structured output
+// the user sees (12 fields from the Phase 6 spec).
+model QueryAssessment {
+  id              String              @id @default(uuid()) @db.VarChar(36)
+  targetDbId      String              @map("target_db_id") @db.VarChar(36)
+  // Snapshot used to validate against (latest at analyze-time).
+  snapshotId      String?             @map("snapshot_id") @db.VarChar(36)
+  mode            QueryAssessmentMode
+  // Raw user input — natural language OR pasted SQL.
+  userInput       String              @map("user_input") @db.LongText
+  // What we interpreted the user wanted (filled by AI for NL mode; mirrors
+  // userInput for SQL mode).
+  intent          String?             @db.Text
+  // The SQL we ended up validating.
+  generatedSql    String              @map("generated_sql") @db.LongText
+  // The hand-improved, production-safe version. May equal generatedSql when
+  // no improvements were needed.
+  optimizedSql    String?             @map("optimized_sql") @db.LongText
+  // The inverse SQL. NEVER auto-executed.
+  rollbackSql     String?             @map("rollback_sql") @db.LongText
+  riskLevel       QueryRiskLevel      @default(SAFE) @map("risk_level")
+  // 0–100, higher is safer.
+  safetyScore     Int                 @default(100) @map("safety_score")
+  // Free-text recommendations summary.
+  recommendations String?             @db.Text
+  // { affectedRows: number|null, lockRiskNotes: string, etc. } — flexible.
+  estimatedImpact Json?               @map("estimated_impact")
+  executionRecommendation String?     @map("execution_recommendation") @db.Text
+  suggestedWindow String?             @map("suggested_window") @db.VarChar(255)
+  monitoringNotes String?             @map("monitoring_notes") @db.Text
+  // Provider + model when NL→SQL was used.
+  aiProvider      String?             @map("ai_provider") @db.VarChar(32)
+  aiModel         String?             @map("ai_model") @db.VarChar(128)
+  errorMessage    String?             @map("error_message") @db.Text
+  createdAt       DateTime            @default(now()) @map("created_at")
+  // The user who initiated. Reserved for future RBAC; today defaults to "system".
+  createdBy       String              @default("system") @map("created_by") @db.VarChar(255)
+
+  targetDb   TargetDatabase           @relation(fields: [targetDbId], references: [id], onDelete: Cascade)
+  snapshot   DbSchemaSnapshot?        @relation(fields: [snapshotId], references: [id], onDelete: SetNull)
+  issues     QueryAssessmentIssue[]
+  executions QueryExecution[]
+
+  @@index([targetDbId])
+  @@index([snapshotId])
+  @@index([riskLevel])
+  @@index([createdAt])
+  @@map("query_assessments")
+}
+
+// Granular issues that contributed to the risk level / safety score.
+model QueryAssessmentIssue {
+  id             String              @id @default(uuid()) @db.VarChar(36)
+  assessmentId   String              @map("assessment_id") @db.VarChar(36)
+  severity       QueryIssueSeverity
+  // Stable codes — MISSING_WHERE, OVERSIZED_VARCHAR, FULL_TABLE_SCAN, etc.
+  category       String              @db.VarChar(64)
+  tableName      String?             @map("table_name") @db.VarChar(255)
+  columnName     String?             @map("column_name") @db.VarChar(255)
+  message        String              @db.Text
+  recommendation String              @db.Text
+  // Structured details: { current, suggested } etc.
+  details        Json?
+
+  assessment QueryAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+
+  @@index([assessmentId])
+  @@index([severity])
+  @@index([category])
+  @@map("query_assessment_issues")
+}
+
+enum QueryExecutionStatus {
+  PENDING            // created, not yet enqueued (legacy — kept for old rows)
+  PENDING_APPROVAL   // Phase 2: normal user submitted, awaiting DEVOPS review
+  REJECTED           // Phase 2: DEVOPS rejected with a reason; never enqueued
+  QUEUED             // enqueued (may have delay if scheduled)
+  RUNNING
+  PAUSED_FOR_LOAD
+  PAUSED_FOR_WINDOW
+  RESCHEDULED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum QueryExecutionPauseReason {
+  PREEMPTED_BY_NEXT_QUERY
+  MAX_DURATION_REACHED
+  MAINTENANCE_WINDOW_END
+  HIGH_LOAD_TIMEOUT
+}
+
+// One row per execution attempt. Multiple per assessment if the user retries
+// (e.g., first scheduled run failed, they re-schedule).
+model QueryExecution {
+  id             String               @id @default(uuid()) @db.VarChar(36)
+  assessmentId   String               @map("assessment_id") @db.VarChar(36)
+  status         QueryExecutionStatus @default(PENDING)
+  // The SQL we actually ran. Pulled from assessment.optimizedSql ?? generatedSql.
+  sqlExecuted    String               @map("sql_executed") @db.LongText
+  // Scheduled run target — null for immediate.
+  scheduledAt    DateTime?            @map("scheduled_at")
+  startedAt      DateTime?            @map("started_at")
+  completedAt    DateTime?            @map("completed_at")
+  // Checkpoint / batching metadata for resumable jobs.
+  checkpointData Json?                @map("checkpoint_data")
+  batchSize      Int?                 @map("batch_size")
+  attemptCount   Int                  @default(0) @map("attempt_count")
+  maxExecutionDurationMs Int?         @map("max_execution_duration_ms")
+  windowEndsAt   DateTime?            @map("window_ends_at")
+  nextEligibleAt DateTime?            @map("next_eligible_at")
+  pausedAt       DateTime?            @map("paused_at")
+  rescheduledAt  DateTime?            @map("rescheduled_at")
+  pausedReason   String?              @map("paused_reason") @db.VarChar(255)
+  lastMetricsSnapshot Json?           @map("last_metrics_snapshot")
+  // Chunked scheduler state for MEDIUM/HIGH executions. SAFE/LOW rows keep
+  // these at their defaults and use the legacy single-statement path.
+  chunkingRequired Boolean             @default(false) @map("chunking_required")
+  chunkPlan      Json?                 @map("chunk_plan")
+  lastCompletedCursor String?          @map("last_completed_cursor") @db.VarChar(255)
+  chunksCompleted Int                  @default(0) @map("chunks_completed")
+  totalExecutionSeconds Int            @default(0) @map("total_execution_seconds")
+  retryCount     Int                   @default(0) @map("retry_count")
+  lastPauseReason QueryExecutionPauseReason? @map("last_pause_reason")
+  // Wall-clock duration of the SQL execution.
+  durationMs     Int?                 @map("duration_ms")
+  // Affected rows reported by the DB.
+  affectedRows   Int?                 @map("affected_rows")
+  errorMessage   String?              @map("error_message") @db.Text
+  // Structured EXPLAIN / log output.
+  executionLog   Json?                @map("execution_log")
+  // Who triggered. Pre-RBAC rows are 'system'. From Phase 1 onward this is
+  // the user's email. The dedicated FK columns below (submittedById /
+  // approvedById) are the source of truth for joins.
+  triggeredBy    String               @default("system") @map("triggered_by") @db.VarChar(255)
+  // Free-text acknowledgement the user typed before high-risk execution
+  // (Phase-1 behaviour) OR the rejection reason DEVOPS supplies on reject
+  // (Phase 2). The new `rejectionReason` column below is the authoritative
+  // home for the latter; `approvalNote` stays for legacy compatibility.
+  approvalNote   String?              @map("approval_note") @db.Text
+  createdAt      DateTime             @default(now()) @map("created_at")
+
+  // ---- Phase 2: approval workflow ----
+  // Hash of `sqlExecuted` taken at submit-time. The worker re-computes this
+  // before opening a DB connection — any mid-flight tampering with the row
+  // (by the API process or anything else) aborts the run.
+  frozenSqlHash    String?  @map("frozen_sql_hash") @db.VarChar(128)
+  // Hash of the targetDbId at submit-time. Same defense-in-depth: prevents
+  // swapping the assessment's targetDb after approval. Stored on the
+  // execution so the worker can re-check without re-reading the assessment.
+  frozenTargetDbId String?  @map("frozen_target_db_id") @db.VarChar(36)
+  // FK to the user who submitted this for review. For DEVOPS self-execute
+  // this is also the approver. For normal users this is the submitter; the
+  // approver lives in `approvedById`.
+  submittedById    String?  @map("submitted_by_id") @db.VarChar(36)
+  submittedBy      User?    @relation("ExecutionSubmittedBy", fields: [submittedById], references: [id], onDelete: SetNull)
+  approvedById     String?  @map("approved_by_id") @db.VarChar(36)
+  approvedBy       User?    @relation("ExecutionApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt       DateTime? @map("approved_at")
+  rejectionReason  String?  @map("rejection_reason") @db.Text
+
+  assessment QueryAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  chunkLogs  QueryExecutionChunkLog[]
+
+  @@index([assessmentId])
+  @@index([status])
+  @@index([scheduledAt])
+  @@index([createdAt])
+  @@index([submittedById])
+  @@index([approvedById])
+  // Per-DB scheduling + serialization lookups (Phase 4 governance).
+  @@index([frozenTargetDbId, status])
+  @@index([frozenTargetDbId, scheduledAt])
+  @@map("query_executions")
+}
+
+model QueryExecutionChunkLog {
+  id             String         @id @default(uuid()) @db.VarChar(36)
+  executionId    String         @map("execution_id") @db.VarChar(36)
+  chunkNumber    Int            @map("chunk_number")
+  cursorStart    String?        @map("cursor_start") @db.VarChar(255)
+  cursorEnd      String?        @map("cursor_end") @db.VarChar(255)
+  rowCount       Int            @map("row_count")
+  durationMs     Int            @map("duration_ms")
+  healthSnapshot Json?          @map("health_snapshot")
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  execution QueryExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+
+  @@index([executionId])
+  @@unique([executionId, chunkNumber])
+  @@map("query_execution_chunk_logs")
+}

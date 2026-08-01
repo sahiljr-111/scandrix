@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pnpm --filter @scandrix/shared-types --filter @scandrix/mysql-inspector --filter @scandrix/query-validator --filter @scandrix/api --filter @scandrix/worker typecheck)",
+      "Bash(pnpm --filter @scandrix/shared-types --filter @scandrix/mysql-inspector --filter @scandrix/query-validator build)"
+    ]
+  }
+}

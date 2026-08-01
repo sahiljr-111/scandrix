@@ -1,0 +1,39 @@
+{
+  "name": "@scandrix/worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scandrix background workers (BullMQ).",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx src/rds-health.spec.ts",
+    "clean": "rm -rf dist .turbo"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch": "^3.1066.0",
+    "@prisma/client": "^5.20.0",
+    "@scandrix/config": "workspace:*",
+    "@scandrix/crypto": "workspace:*",
+    "@scandrix/db": "workspace:*",
+    "@scandrix/drift-engine": "workspace:*",
+    "@scandrix/logger": "workspace:*",
+    "@scandrix/mysql-inspector": "workspace:*",
+    "@scandrix/optimization-engine": "workspace:*",
+    "@scandrix/query-analyzer": "workspace:*",
+    "@scandrix/query-validator": "workspace:*",
+    "@scandrix/repo-scanner": "workspace:*",
+    "@scandrix/sequelize-parser": "workspace:*",
+    "@scandrix/shared-types": "workspace:*",
+    "bullmq": "^5.13.2",
+    "ioredis": "^5.4.1",
+    "mysql2": "^3.11.3",
+    "simple-git": "^3.27.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.16.10",
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.2"
+  }
+}

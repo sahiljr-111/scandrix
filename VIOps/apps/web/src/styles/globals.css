@@ -1,0 +1,176 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 220 20% 97%;
+    --foreground: 222 47% 11%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 222 47% 11%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 47% 11%;
+
+    --border: 220 16% 90%;
+    --input: 220 16% 90%;
+
+    --primary: 244 75% 57%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 220 16% 96%;
+    --secondary-foreground: 222 47% 11%;
+
+    --muted: 220 16% 95%;
+    --muted-foreground: 215 16% 47%;
+
+    --accent: 244 75% 96%;
+    --accent-foreground: 244 65% 35%;
+
+    --destructive: 0 84% 60%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 142 71% 45%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 38 92% 50%;
+    --warning-foreground: 0 0% 100%;
+
+    --ring: 244 75% 57%;
+    --radius: 0.75rem;
+
+    --sidebar: 0 0% 100%;
+    --sidebar-foreground: 222 47% 11%;
+    --sidebar-border: 220 16% 92%;
+    --sidebar-accent: 244 75% 96%;
+    --sidebar-accent-foreground: 244 65% 35%;
+  }
+
+  .dark {
+    --background: 224 25% 8%;
+    --foreground: 213 31% 91%;
+
+    --card: 224 25% 11%;
+    --card-foreground: 213 31% 91%;
+
+    --popover: 224 25% 11%;
+    --popover-foreground: 213 31% 91%;
+
+    --border: 216 24% 18%;
+    --input: 216 24% 18%;
+
+    --primary: 244 75% 65%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 216 24% 14%;
+    --secondary-foreground: 213 31% 91%;
+
+    --muted: 216 24% 14%;
+    --muted-foreground: 215 16% 65%;
+
+    --accent: 244 35% 20%;
+    --accent-foreground: 244 75% 85%;
+
+    --destructive: 0 70% 55%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 142 60% 50%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 38 85% 55%;
+    --warning-foreground: 0 0% 0%;
+
+    --ring: 244 75% 65%;
+
+    --sidebar: 224 25% 11%;
+    --sidebar-foreground: 213 31% 91%;
+    --sidebar-border: 216 24% 18%;
+    --sidebar-accent: 244 35% 20%;
+    --sidebar-accent-foreground: 244 75% 85%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: var(--font-space-grotesk);
+    font-feature-settings: 'cv11', 'ss01';
+  }
+
+  /* Subtle dotted background for the app shell — adds visual interest without distraction */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: -1;
+    background-image: radial-gradient(circle, hsl(var(--border)) 1px, transparent 1px);
+    background-size: 24px 24px;
+    opacity: 0.4;
+  }
+
+  /* Refined scrollbars */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 999px;
+    border: 2px solid hsl(var(--background));
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.4);
+  }
+}
+
+@layer components {
+  .gradient-primary {
+    background-image: linear-gradient(135deg, hsl(244 75% 60%) 0%, hsl(258 70% 55%) 100%);
+  }
+  .gradient-success {
+    background-image: linear-gradient(135deg, hsl(142 71% 45%) 0%, hsl(160 65% 42%) 100%);
+  }
+  .gradient-warning {
+    background-image: linear-gradient(135deg, hsl(38 92% 55%) 0%, hsl(25 90% 55%) 100%);
+  }
+  .gradient-destructive {
+    background-image: linear-gradient(135deg, hsl(0 84% 60%) 0%, hsl(340 80% 55%) 100%);
+  }
+
+  .card-elevated {
+    box-shadow:
+      0 1px 2px hsl(220 30% 40% / 0.04),
+      0 1px 3px hsl(220 30% 40% / 0.06);
+  }
+
+  .card-hover {
+    @apply transition-all duration-200;
+  }
+  .card-hover:hover {
+    box-shadow:
+      0 4px 12px hsl(220 30% 40% / 0.08),
+      0 2px 4px hsl(220 30% 40% / 0.06);
+    transform: translateY(-1px);
+  }
+
+  /* Shared interactive button shape for icon buttons, table arrows, etc.
+     Replaces ad-hoc hover styles so every clickable icon feels the same. */
+  .icon-button {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-all duration-150;
+  }
+  .icon-button:hover {
+    @apply bg-accent text-accent-foreground;
+  }
+  .icon-button:active {
+    transform: scale(0.96);
+  }
+}

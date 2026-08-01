@@ -1,0 +1,32 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+<rect width="512" height="512" rx="102" fill="#5B4FD9"/>
+<g opacity="0.13" fill="white">
+<circle cx="72" cy="72" r="5"/><circle cx="112" cy="72" r="5"/><circle cx="152" cy="72" r="5"/><circle cx="192" cy="72" r="5"/><circle cx="232" cy="72" r="5"/><circle cx="272" cy="72" r="5"/><circle cx="312" cy="72" r="5"/><circle cx="352" cy="72" r="5"/><circle cx="392" cy="72" r="5"/><circle cx="432" cy="72" r="5"/>
+<circle cx="72" cy="112" r="5"/><circle cx="112" cy="112" r="5"/><circle cx="152" cy="112" r="5"/><circle cx="192" cy="112" r="5"/><circle cx="232" cy="112" r="5"/><circle cx="272" cy="112" r="5"/><circle cx="312" cy="112" r="5"/><circle cx="352" cy="112" r="5"/><circle cx="392" cy="112" r="5"/><circle cx="432" cy="112" r="5"/>
+<circle cx="72" cy="152" r="5"/><circle cx="112" cy="152" r="5"/><circle cx="432" cy="152" r="5"/><circle cx="392" cy="152" r="5"/>
+<circle cx="72" cy="192" r="5"/><circle cx="432" cy="192" r="5"/>
+<circle cx="72" cy="232" r="5"/><circle cx="432" cy="232" r="5"/>
+<circle cx="72" cy="272" r="5"/><circle cx="432" cy="272" r="5"/>
+<circle cx="72" cy="312" r="5"/><circle cx="112" cy="312" r="5"/><circle cx="272" cy="312" r="5"/><circle cx="312" cy="312" r="5"/><circle cx="352" cy="312" r="5"/><circle cx="392" cy="312" r="5"/><circle cx="432" cy="312" r="5"/>
+<circle cx="72" cy="352" r="5"/><circle cx="112" cy="352" r="5"/><circle cx="152" cy="352" r="5"/><circle cx="192" cy="352" r="5"/><circle cx="232" cy="352" r="5"/><circle cx="272" cy="352" r="5"/><circle cx="312" cy="352" r="5"/><circle cx="352" cy="352" r="5"/><circle cx="392" cy="352" r="5"/><circle cx="432" cy="352" r="5"/>
+</g>
+<rect x="56" y="56" width="50" height="50" rx="10" fill="white" fill-opacity="0.18" stroke="white" stroke-opacity="0.5" stroke-width="3"/>
+<circle cx="81" cy="81" r="10" fill="white" fill-opacity="0.6"/>
+<line x1="81" y1="106" x2="81" y2="170" stroke="white" stroke-opacity="0.45" stroke-width="5"/>
+<line x1="30" y1="81" x2="56" y2="81" stroke="white" stroke-opacity="0.3" stroke-width="5"/>
+<rect x="406" y="56" width="50" height="50" rx="10" fill="white" fill-opacity="0.18" stroke="white" stroke-opacity="0.5" stroke-width="3"/>
+<circle cx="431" cy="81" r="10" fill="white" fill-opacity="0.6"/>
+<line x1="431" y1="106" x2="431" y2="170" stroke="white" stroke-opacity="0.45" stroke-width="5"/>
+<line x1="456" y1="81" x2="482" y2="81" stroke="white" stroke-opacity="0.3" stroke-width="5"/>
+<polyline points="81,170 256,400 431,170" fill="none" stroke="white" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="256" cy="400" r="30" fill="white"/>
+<circle cx="256" cy="400" r="15" fill="#5B4FD9"/>
+<line x1="256" y1="430" x2="256" y2="466" stroke="white" stroke-opacity="0.4" stroke-width="5"/>
+<line x1="220" y1="466" x2="292" y2="466" stroke="white" stroke-opacity="0.35" stroke-width="5"/>
+<circle cx="220" cy="466" r="7" fill="white" fill-opacity="0.35"/>
+<circle cx="292" cy="466" r="7" fill="white" fill-opacity="0.35"/>
+<line x1="0" y1="290" x2="52" y2="290" stroke="white" stroke-opacity="0.3" stroke-width="4"/>
+<circle cx="8" cy="290" r="6" fill="white" fill-opacity="0.3"/>
+<line x1="460" y1="290" x2="512" y2="290" stroke="white" stroke-opacity="0.3" stroke-width="4"/>
+<circle cx="504" cy="290" r="6" fill="white" fill-opacity="0.3"/>
+</svg>
